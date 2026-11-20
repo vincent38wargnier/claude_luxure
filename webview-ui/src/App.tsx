@@ -834,6 +834,10 @@ export default function App() {
     vscode.postMessage({ type: "summarizeAllSessions" });
   }, []);
 
+  const handleExportConversation = useCallback((sessionId: string) => {
+    vscode.postMessage({ type: "exportConversation", sessionId });
+  }, []);
+
   const handleSetMarkerNote = useCallback((note: string) => {
     vscode.postMessage({ type: "setMarkerNote", note });
   }, []);
@@ -987,6 +991,7 @@ export default function App() {
         summarizeProgress={summarizeProgress}
         onSummarizeSession={handleSummarizeSession}
         onSummarizeAll={handleSummarizeAll}
+        onExportConversation={handleExportConversation}
         queuedMessages={queues[activeId ?? ""] ?? []}
         onQueueEdit={handleEditQueued}
         onQueueRemove={handleRemoveQueued}

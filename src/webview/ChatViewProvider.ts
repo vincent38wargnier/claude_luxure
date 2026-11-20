@@ -72,6 +72,12 @@ import { LlmSuggester } from "../utils/llmSuggester";
 import { log } from "../utils/logger";
 import { TranscriptStore } from "../utils/transcriptStore";
 import {
+  buildConversationExport,
+  locateClaudeSession,
+  locateCodexRollout,
+  type ExportResult,
+} from "../export/conversationExport";
+import {
   PERF,
   measureStatePayload,
   perfLog,
@@ -2672,6 +2678,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       case "summarizeSession":
         void this.handleSummarizeSession(message.sessionId);
+        break;
+
+      case "exportConversation":
+        void this.exportConversation(message.sessionId);
         break;
 
       case "annotateResult": {
@@ -6776,6 +6786,119 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch (err) {
       log("WARN", "openFileLink failed:", String(err));
       vscode.window.showWarningMessage(`Couldn't open ${link.filePath}: ${String(err)}`);
+    }
+  }
+
+  /**
+   * Export a conversation (default: the focused pane's) as a .zip anyone can
+   * continue from: the CLI's own session log with a resume script, a readable
+   * transcript and a handoff brief for other agents. See
+   * src/export/conversationExport.ts for what goes in and what is stripped.
+   */
+  async exportConversation(tabId?: string): Promise<void> {
+    const key = tabId || this.activeKey;
+    const runtime = key ? this.runtimes.get(key) : undefined;
+    const sessionId = runtime?.sessionId ?? (key && !isDraftKey(key) ? key : undefined);
+    if (!sessionId) {
+      void vscode.window.showInformationMessage(
+        "Nothing to export yet: this conversation has no messages."
+      );
+      return;
+    }
+
+    const accountId =
+      runtime?.accountId ??
+      this.context.workspaceState.get<string>(`claude-luxure.accountFor.${sessionId}`);
+    const codex = this.isCodexAccount(accountId);
+    const cwds = [runtime?.worktreeCwd, this.getWorkspacePath()];
+    const codexHomes = codex ? [this.getConfigDirForAccount(accountId)] : [];
+    const source = codex
+      ? locateCodexRollout(sessionId, codexHomes) ?? locateClaudeSession(sessionId, cwds)
+      : locateClaudeSession(sessionId, cwds) ?? locateCodexRollout(sessionId, codexHomes);
+    if (!source) {
+      void vscode.window.showWarningMessage(
+        `Couldn't find the session log for this conversation (${sessionId.slice(0, 8)}). The CLI may not have saved it, or it was deleted.`
+      );
+      return;
+    }
+
+    const tabName = this.tabNameFor(sessionId);
+    const title =
+      this.context.workspaceState.get<string>(`claude-luxure.sessionTitle.${sessionId}`) ||
+      (tabName !== "New chat" ? tabName : "");
+    const settings =
+      runtime ??
+      this.context.workspaceState.get<{ mode?: Mode; model?: string; effort?: EffortLevel }>(
+        `claude-luxure.settingsFor.${sessionId}`
+      );
+
+    let result: ExportResult;
+    try {
+      result = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: "Preparing the export…" },
+        () =>
+          buildConversationExport(source, {
+            title,
+            summary: this.context.workspaceState.get<string>(
+              `claude-luxure.sessionSummary.${sessionId}`
+            ),
+            model: settings?.model,
+            effort: settings?.effort,
+            mode: settings?.mode,
+          })
+      );
+    } catch (err) {
+      log("ERROR", "Conversation export failed", sessionId, err);
+      void vscode.window.showErrorMessage(
+        `Export failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return;
+    }
+
+    const downloads = path.join(os.homedir(), "Downloads");
+    const baseDir = fs.existsSync(downloads) ? downloads : os.homedir();
+    const target = await vscode.window.showSaveDialog({
+      title: "Export conversation",
+      saveLabel: "Export",
+      defaultUri: vscode.Uri.file(path.join(baseDir, `${result.folderName}.zip`)),
+      filters: { "Zip archive": ["zip"] },
+    });
+    if (!target) {
+      return;
+    }
+    try {
+      await fs.promises.writeFile(target.fsPath, result.zip);
+    } catch (err) {
+      void vscode.window.showErrorMessage(
+        `Couldn't save the export: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return;
+    }
+    log(
+      "INFO",
+      `Exported conversation ${sessionId} (${source.provider}) → ${target.fsPath}`,
+      `${result.zip.length} bytes`,
+      JSON.stringify(result.stats),
+      `blanked=${result.redactedEntries} dropped=${result.droppedEntries}`
+    );
+
+    const kb = result.zip.length / 1024;
+    const size = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(kb))} KB`;
+    const reveal =
+      process.platform === "darwin"
+        ? "Reveal in Finder"
+        : process.platform === "win32"
+          ? "Reveal in File Explorer"
+          : "Open Containing Folder";
+    const pick = await vscode.window.showInformationMessage(
+      `Exported "${result.title}" (${result.stats.userMessages} user message${result.stats.userMessages === 1 ? "" : "s"}, ${size}). It holds every file and command output the agent saw, so review it before sharing.`,
+      reveal,
+      "Copy Path"
+    );
+    if (pick === reveal) {
+      void vscode.commands.executeCommand("revealFileInOS", target);
+    } else if (pick === "Copy Path") {
+      void vscode.env.clipboard.writeText(target.fsPath);
     }
   }
 

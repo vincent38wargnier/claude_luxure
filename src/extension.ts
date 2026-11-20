@@ -79,6 +79,12 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand("claude-luxure.exportConversation", async () => {
+      await provider.exportConversation();
+    })
+  );
+
+  context.subscriptions.push(
     vscode.commands.registerCommand("claude-luxure.addToChat", async (uri?: vscode.Uri) => {
       const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       let filePath: string;

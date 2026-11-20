@@ -124,6 +124,7 @@ interface ChatViewProps {
   summarizeProgress?: { done: number; total: number } | null;
   onSummarizeSession?: (sessionId: string) => void;
   onSummarizeAll?: () => void;
+  onExportConversation?: (sessionId: string) => void;
   queuedMessages?: QueuedMessage[];
   onQueueEdit?: (id: string, text: string) => void;
   onQueueRemove?: (id: string) => void;
@@ -212,6 +213,7 @@ export default function ChatView({
   summarizeProgress,
   onSummarizeSession,
   onSummarizeAll,
+  onExportConversation,
   queuedMessages,
   onQueueEdit,
   onQueueRemove,
@@ -344,6 +346,7 @@ export default function ChatView({
         summarizeProgress={summarizeProgress}
         onSummarizeSession={onSummarizeSession}
         onSummarizeAll={onSummarizeAll}
+        onExport={onExportConversation}
       />
 
       {/* Messages area — relative wrapper so the conversation's post-it can

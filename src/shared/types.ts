@@ -374,6 +374,8 @@ export type WebviewMessage =
   | { type: "refreshUsage" }
   | { type: "summarizeSession"; sessionId: string }
   | { type: "summarizeAllSessions" }
+  /** Export a conversation as a .zip (default: the focused pane's). */
+  | { type: "exportConversation"; sessionId?: string }
   /** Post-it clicked: re-pick the active conversation's emoji from recent context. */
   | { type: "setMarkerNote"; note: string }
   | { type: "dismissTask"; toolUseId: string }

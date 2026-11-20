@@ -35,6 +35,8 @@ interface TabBarProps {
   summarizeProgress?: { done: number; total: number } | null;
   onSummarizeSession?: (sessionId: string) => void;
   onSummarizeAll?: () => void;
+  /** Export a conversation as a .zip (session log + transcript + handoff). */
+  onExport?: (sessionId: string) => void;
 }
 
 function truncate(text: string, max: number): string {
@@ -72,6 +74,17 @@ export function IdleBadge({ since, now, dim }: { since: number; now: number; dim
     >
       {label}
     </span>
+  );
+}
+
+/** Box with an arrow leaving it: "take this conversation elsewhere". */
+function ExportIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
+      <polyline points="16 6 12 2 8 6" />
+      <line x1="12" y1="2" x2="12" y2="15" />
+    </svg>
   );
 }
 
@@ -129,6 +142,7 @@ export default function TabBar({
   summarizeProgress,
   onSummarizeSession,
   onSummarizeAll,
+  onExport,
 }: TabBarProps) {
   const [showHistory, setShowHistory] = useState(false);
   const [search, setSearch] = useState("");
@@ -537,6 +551,21 @@ export default function TabBar({
                                 dim
                               />
                             )}
+                            {onExport && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onExport(session.id);
+                                  setShowHistory(false);
+                                  setSearch("");
+                                }}
+                                aria-label={`Export "${truncate(label, 40)}" as a zip`}
+                                title="Export as a .zip: continue it in another CLI or hand it to someone"
+                                className="shrink-0 p-0.5 rounded text-vscode-descriptionFg opacity-0 group-hover:opacity-70 group-focus-within:opacity-70 focus-visible:opacity-100 hover:!opacity-100 hover:bg-[rgba(255,255,255,0.1)] transition-all"
+                              >
+                                <ExportIcon size={12} />
+                              </button>
+                            )}
                             {onSummarizeSession && (
                               <button
                                 onClick={(e) => {
@@ -575,6 +604,22 @@ export default function TabBar({
             </div>
           )}
         </div>
+
+        {onExport && (
+          <button
+            onClick={() => currentTabId && onExport(currentTabId)}
+            disabled={!currentTabId || isDraftTab(currentTabId)}
+            aria-label="Export this conversation as a zip"
+            title={
+              !currentTabId || isDraftTab(currentTabId)
+                ? "Export: send a message first, then export this conversation as a .zip"
+                : "Export this conversation as a .zip: continue it in another CLI or hand it to someone"
+            }
+            className="p-1 rounded text-vscode-descriptionFg hover:text-vscode-fg hover:bg-[rgba(255,255,255,0.06)] transition-colors disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-vscode-descriptionFg"
+          >
+            <ExportIcon />
+          </button>
+        )}
 
         {onCloseAll && (
           <button

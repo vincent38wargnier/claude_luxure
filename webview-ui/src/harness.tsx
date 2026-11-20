@@ -675,6 +675,7 @@ function ChatHarness() {
         splitActive={splitOpen}
         onMoveTab={moveTab}
         onCloseAllTabs={noop}
+        onExportConversation={(id) => console.log(`[harness] exportConversation ${id}`)}
         marker={activeId ? markers[activeId] ?? null : null}
         markerBusy={activeId === "s-main" && markerBusy}
         onSetMarkerNote={activeId ? setNoteFor(activeId) : undefined}

@@ -65,6 +65,10 @@
       {
         "command": "claude-luxure.addToChat",
         "title": "Add to Claude Luxure"
+      },
+      {
+        "command": "claude-luxure.exportConversation",
+        "title": "Claude Luxure: Export Conversation as Zip…"
       }
     ],
     "keybindings": [
