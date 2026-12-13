@@ -22,6 +22,7 @@ import {
   startCodexDeviceLogin,
 } from "../cli/codex-auth";
 import { resolveCodexPath, hasCodexBinary } from "../utils/codex-path";
+import { codexPickerOptions } from "../utils/codexModelChoices";
 import {
   detectKeyAuth,
   fetchModelCatalog,
@@ -508,10 +509,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private model: string | undefined;
   /** Last Codex model chosen, mirroring {@link model} for the Claude side. */
   private codexModel: string | undefined;
-  /** Models the signed-in Codex account can use, filled lazily by
-   * {@link refreshCodexModels} — the picker is account-specific, unlike
-   * Claude's static list. */
-  private codexModelOptions: { id: string; label: string }[] = [];
+  /** Models each Codex account can use, keyed by account id and filled by
+   * {@link refreshCodexModels}. Codex lists what the signed-in plan AND the
+   * installed CLI version can run (newer models only reach newer clients), so
+   * the picker is per-account, unlike Claude's static list. */
+  private codexModelOptions = new Map<string, { id: string; label: string }[]>();
+  /** Accounts whose list was already requested this session — one
+   * `codex app-server` spawn per account, not one per sendState. */
+  private codexModelsRequested = new Set<string>();
   private effort: EffortLevel | undefined;
   /** Workspace default for the global-memory switch (per-conversation override
    * lives on the runtime). undefined → on (load the machine-wide CLAUDE.md). */
@@ -5249,9 +5254,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * signed-in plan can actually run, so this is per-account and can change on
    * reconnect — unlike Claude's static list baked into the webview. */
   private async refreshCodexModels(accountId: string | undefined): Promise<void> {
-    if (!this.isCodexAccount(accountId)) {
+    if (!accountId || !this.isCodexAccount(accountId)) {
       return;
     }
+    this.codexModelsRequested.add(accountId);
     const models = await codexModels(
       resolveCodexPath(),
       this.getConfigDirForAccount(accountId)
@@ -5259,8 +5265,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (models.length === 0) {
       return; // keep the last known list rather than emptying the picker
     }
-    this.codexModelOptions = models;
+    this.codexModelOptions.set(accountId, models);
     this.sendState();
+  }
+
+  /** The picker list for a Codex conversation, fetched on first use. A
+   * conversation restored by Reload Window never goes through
+   * handleSwitchAccount, and an empty list makes the picker fall back to
+   * Claude's models. */
+  private codexModelOptionsFor(
+    accountId: string | undefined
+  ): { id: string; label: string }[] {
+    if (accountId && !this.codexModelsRequested.has(accountId)) {
+      void this.refreshCodexModels(accountId);
+    }
+    return (accountId && this.codexModelOptions.get(accountId)) || [];
   }
 
   /** Best-effort removal of config files from long-gone spawns. */
@@ -7171,7 +7190,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // on the signed-in account and a custom endpoint's on what the user
       // listed for it, so those are pushed with the state.
       modelOptions: this.isCodexAccount(runtime.accountId)
-        ? this.codexModelOptions
+        ? codexPickerOptions(
+            this.codexModelOptionsFor(runtime.accountId),
+            this.codexModelFor(runtime)
+          )
         : this.isCustomAccount(runtime.accountId)
           ? this.accountFor(runtime.accountId)?.models
           : undefined,
