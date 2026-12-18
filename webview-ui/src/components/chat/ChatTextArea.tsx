@@ -1,4 +1,13 @@
-import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
+import {
+  forwardRef,
+  useState,
+  useRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+} from "react";
 import TextareaAutosize from "react-textarea-autosize";
 import {
   Square,
@@ -7,6 +16,7 @@ import {
   ArrowUp,
   ChevronRight,
   RotateCw,
+  StickyNote,
 } from "lucide-react";
 import vscode from "../../vscode";
 import type { Mode, EffortLevel, ContextInfo, McpServerStatus, StoredAccount, UsageInfo } from "../../types";
@@ -76,6 +86,8 @@ interface ChatTextAreaProps {
   externalFiles?: string[];
   onClearExternalFiles?: () => void;
   onSend: (text: string, images?: string[], mentions?: string[]) => void;
+  /** Park the composer's content (text + images) as a saved draft. */
+  onSaveDraft?: (text: string, images: string[]) => void;
   onCancel: () => void;
   onModeChange: (mode: Mode) => void;
   onModelChange: (model: string) => void;
@@ -97,6 +109,14 @@ interface ChatTextAreaProps {
   onRemoveAccount?: (accountId: string) => void;
   onReauthAccount?: (accountId: string) => void;
   onLogoutAccount?: (accountId: string) => void;
+}
+
+/** What the chat view can do to the composer — read and replace its content
+ * (loading a saved draft back, parking what was there first). */
+export interface ComposerHandle {
+  getContent: () => { text: string; images: string[] };
+  setContent: (text: string, images: string[]) => void;
+  showNotice: (text: string) => void;
 }
 
 
@@ -302,7 +322,7 @@ function ContextBadge({ context }: { context: ContextInfo }) {
   );
 }
 
-export default function ChatTextArea({
+const ChatTextArea = forwardRef<ComposerHandle, ChatTextAreaProps>(function ChatTextArea({
   mode,
   model,
   modelOptions,
@@ -323,6 +343,7 @@ export default function ChatTextArea({
   externalFiles,
   onClearExternalFiles,
   onSend,
+  onSaveDraft,
   onCancel,
   onModeChange,
   onModelChange,
@@ -344,7 +365,7 @@ export default function ChatTextArea({
   onRemoveAccount,
   onReauthAccount,
   onLogoutAccount,
-}: ChatTextAreaProps) {
+}: ChatTextAreaProps, ref) {
   const [inputValue, setInputValue] = useState("");
   const [selectedImages, setSelectedImages] = useState<string[]>([]);
   // Transient composer notice (image cap hit, folder dropped, oversized file…)
@@ -701,6 +722,41 @@ export default function ChatTextArea({
     delete draftsRef.current[draftKey];
   }, [inputValue, selectedImages, onSend, draftKey]);
 
+  /** Swap in new content — a loaded draft, or empty after parking one. Menus
+   * and suggestions belonged to the text being replaced. */
+  const replaceContent = useCallback((text: string, images: string[]) => {
+    setInputValue(text);
+    setSelectedImages(images);
+    setShowContextMenu(false);
+    setShowSlashMenu(false);
+    setSlashMenuQuery("");
+    setContextMenuQuery("");
+    setHistoryDismissed(true);
+    setAiSuggestion(null);
+    setExpandSuggestion(null);
+    setTimeout(() => {
+      const ta = textareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.selectionStart = ta.selectionEnd = text.length;
+      }
+    }, 0);
+  }, []);
+
+  // "Save draft": park what's written (text + images) as a sticky note on this
+  // conversation and clear the composer — for when something more urgent has
+  // to go out first.
+  const handleSaveDraft = useCallback(() => {
+    const text = inputValueRef.current;
+    const images = selectedImagesRef.current;
+    if (!onSaveDraft || (!text.trim() && images.length === 0)) {
+      return;
+    }
+    onSaveDraft(text, images);
+    replaceContent("", []);
+    delete draftsRef.current[draftKey];
+  }, [onSaveDraft, replaceContent, draftKey]);
+
   const insertSlashCommand = useCallback((command: CliCommand) => {
     setInputValue(`${command.name} `);
     setShowSlashMenu(false);
@@ -949,6 +1005,19 @@ export default function ChatTextArea({
     noticeTimer.current = setTimeout(() => setComposerNotice(null), 4000);
   }, []);
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      getContent: () => ({
+        text: inputValueRef.current,
+        images: selectedImagesRef.current,
+      }),
+      setContent: replaceContent,
+      showNotice,
+    }),
+    [replaceContent, showNotice]
+  );
+
   /** Attach image blobs as data-URL thumbnails, surfacing any cut by the cap. */
   const attachImageFiles = useCallback(
     (imageFiles: File[]) => {
@@ -1078,6 +1147,9 @@ export default function ChatTextArea({
   const canSend =
     !isStreaming &&
     cliStatus !== "starting" &&
+    (inputValue.trim().length > 0 || selectedImages.length > 0);
+  const canSaveDraft =
+    !!onSaveDraft &&
     (inputValue.trim().length > 0 || selectedImages.length > 0);
 
   return (
@@ -1299,6 +1371,20 @@ export default function ChatTextArea({
           >
             <ImageIcon size={14} />
           </button>
+          {onSaveDraft && (
+            <button
+              type="button"
+              onClick={handleSaveDraft}
+              disabled={!canSaveDraft}
+              className={`p-1 rounded transition-opacity text-vscode-fg ${
+                canSaveDraft ? "opacity-60 hover:opacity-100" : "opacity-25"
+              }`}
+              title="Save as draft: keep this message and its images as a sticky note, and clear the composer"
+              aria-label="Save as draft"
+            >
+              <StickyNote size={14} />
+            </button>
+          )}
 
           {isStreaming ? (
             <button
@@ -1329,4 +1415,6 @@ export default function ChatTextArea({
       <UsageBars usage={usage ?? null} />
     </div>
   );
-}
+});
+
+export default ChatTextArea;

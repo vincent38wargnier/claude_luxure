@@ -51,6 +51,7 @@ import {
   Mode,
   ProofAnnotation,
   PromptHistoryEntry,
+  SavedDraft,
   SessionMarker,
   StoredAccount,
   TaskActivity,
@@ -378,6 +379,18 @@ const POSTIT_COLORS = [
  * stay a glanceable sticky rather than a paragraph. */
 const MARKER_NOTE_MAX = 80;
 
+/** workspaceState key holding every conversation's saved drafts. */
+const SAVED_DRAFTS_KEY = "claude-luxure.savedDrafts";
+
+/** A saved draft as persisted: images are image-cache file paths (a data URL
+ * survives only when the cache could not be written, so nothing is dropped). */
+interface StoredDraft {
+  id: string;
+  text: string;
+  images: string[];
+  createdAt: number;
+}
+
 /** Keyword fallback when the one-shot emoji pick fails (offline, usage limit):
  * a coarse topic match beats a broken blank post-it. */
 const EMOJI_HEURISTICS: [RegExp, string][] = [
@@ -469,6 +482,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** data-URL → webview-URI image cache (see externalizeImage). */
   private imageCacheDir?: string;
   private imageCacheIndex = new Map<string, string>();
+  /** Saved drafts per conversation key, loaded lazily from workspaceState. */
+  private savedDraftsCache?: Record<string, StoredDraft[]>;
   /** Webview liveness watchdog (renderer crashes emit no VS Code event). */
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private lastWebviewSignal = Date.now();
@@ -769,6 +784,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private migrateDraftToSession(draftKey: string, sessionId: string, runtime: SessionRuntime): void {
     this.runtimes.delete(draftKey);
     this.moveDisplayWindow(draftKey, sessionId);
+    this.moveSavedDrafts(draftKey, sessionId);
     runtime.sessionId = sessionId;
     delete runtime.draftId;
     this.runtimes.set(sessionId, runtime);
@@ -1759,6 +1775,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleCloseTab(tabId: string): Promise<void> {
+    // A chat that never sent anything has no History entry to come back to,
+    // so closing it would strand its saved drafts for good — ask first.
+    const stranded = isDraftKey(tabId) ? this.savedDraftCount(tabId) : 0;
+    if (stranded > 0) {
+      const plural = stranded === 1 ? "" : "s";
+      const choice = await vscode.window.showWarningMessage(
+        `This chat has ${stranded} saved draft${plural}`,
+        {
+          modal: true,
+          detail: `Nothing was sent in it yet, so it won't appear in History. Closing it deletes the draft${plural}.`,
+        },
+        `Close and Delete Draft${plural}`
+      );
+      if (choice !== `Close and Delete Draft${plural}`) {
+        return;
+      }
+      delete this.savedDraftsAll()[tabId];
+      this.persistSavedDrafts();
+    }
     const runtime = this.runtimes.get(tabId);
     if (runtime) {
       this.stopRuntimeBridge(tabId, runtime);
@@ -1799,14 +1834,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Cursor-style "Close All": closes every open tab in both panes, except
    * conversations with a turn still running — closing those would kill the
-   * work mid-flight. Closed sessions stay recoverable from History. */
+   * work mid-flight — and never-sent chats holding saved drafts (they have no
+   * History entry to reopen them from). Closed sessions stay recoverable from
+   * History, saved drafts included. */
   private handleCloseAllTabs(): void {
     const wasSplit = this.paneTabs[1].length > 0;
     for (const pane of [0, 1] as const) {
       const keep: string[] = [];
       for (const id of this.paneTabs[pane]) {
         const runtime = this.runtimes.get(id);
-        if (runtime?.streamingMessageId) {
+        if (
+          runtime?.streamingMessageId ||
+          (isDraftKey(id) && this.savedDraftCount(id) > 0)
+        ) {
           keep.push(id);
           continue;
         }
@@ -2675,6 +2715,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       case "refreshUsage":
         void this.pollUsageForAll();
+        break;
+
+      case "saveDraft":
+        this.handleSaveDraft(message.tabId, message.text, message.images);
+        break;
+
+      case "deleteDraft":
+        this.handleDeleteDraft(message.tabId, message.draftId);
         break;
 
       case "setMarkerNote":
@@ -4904,6 +4952,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (newKey !== oldKey) {
       this.runtimes.delete(oldKey);
       this.moveDisplayWindow(oldKey, newKey);
+      this.moveSavedDrafts(oldKey, newKey);
       this.runtimes.set(newKey, runtime);
       this.renameTab(oldKey, newKey);
     }
@@ -7218,7 +7267,140 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // when the user switches back to a running conversation.
       liveTimeline: this.slimTimeline(runtime.currentTimeline),
       liveActivities: this.slimActivities(runtime.currentActivities),
+      savedDrafts: this.savedDraftsView(key),
     };
+  }
+
+  // ── Saved drafts ──────────────────────────────────────────────────────────
+  // "Save draft" parks the composer's content (text + images) as a sticky note
+  // on the conversation it was written in; clicking the note loads it back.
+  // One workspaceState entry holds every conversation's list, so following a
+  // re-key (draft → real session id, edit, fork switch) is a single move.
+  // Images live in the on-disk image cache and are stored as file paths, never
+  // base64: the memento stays small and the webview gets cheap resource URIs
+  // (handleSendMessage turns them back into base64 for the CLI).
+
+  private savedDraftsAll(): Record<string, StoredDraft[]> {
+    if (!this.savedDraftsCache) {
+      this.savedDraftsCache = {
+        ...(this.context.workspaceState.get<Record<string, StoredDraft[]>>(
+          SAVED_DRAFTS_KEY
+        ) ?? {}),
+      };
+    }
+    return this.savedDraftsCache;
+  }
+
+  private persistSavedDrafts(): void {
+    void this.context.workspaceState.update(
+      SAVED_DRAFTS_KEY,
+      this.savedDraftsAll()
+    );
+  }
+
+  private savedDraftCount(key: string): number {
+    return this.savedDraftsAll()[key]?.length ?? 0;
+  }
+
+  /** A conversation's drafts as the webview renders them (oldest first). */
+  private savedDraftsView(key: string): SavedDraft[] | undefined {
+    const list = this.savedDraftsAll()[key];
+    if (!list || list.length === 0) {
+      return undefined;
+    }
+    const webview = this.webview;
+    return list.map((d) => ({
+      id: d.id,
+      text: d.text,
+      images:
+        d.images.length > 0
+          ? d.images.map((img) =>
+              img.startsWith("data:")
+                ? this.externalizeImage(img)
+                : webview
+                  ? webview.asWebviewUri(vscode.Uri.file(img)).toString()
+                  : img
+            )
+          : undefined,
+      createdAt: d.createdAt,
+    }));
+  }
+
+  /** Where a composer image is kept: a pasted/dropped data URL is written to
+   * the image cache; an image loaded back from an earlier draft is already a
+   * cache resource URI. Anything else is kept as-is rather than dropped. */
+  private draftImageForStorage(src: string): string {
+    const cached = this.webviewUriToFile(src);
+    if (cached) {
+      return cached;
+    }
+    if (src.startsWith("data:image/")) {
+      return this.writeImageCacheFile(src) ?? src;
+    }
+    return src;
+  }
+
+  private handleSaveDraft(
+    tabId: string | undefined,
+    text: string,
+    images: string[] | undefined
+  ): void {
+    if (!text.trim() && !images?.length) {
+      return;
+    }
+    if (!tabId && !this.activeKey) {
+      this.getActiveRuntime(); // creates the draft conversation it lands on
+    }
+    const key = tabId || this.activeKey!;
+    const draft: StoredDraft = {
+      id: generateId(),
+      text,
+      images: (images ?? []).map((img) => this.draftImageForStorage(img)),
+      createdAt: Date.now(),
+    };
+    const all = this.savedDraftsAll();
+    all[key] = [...(all[key] ?? []), draft];
+    this.persistSavedDrafts();
+    log(
+      "INFO",
+      `Saved draft ${draft.id} on ${key} (${text.length} chars, ${draft.images.length} images)`
+    );
+    this.refreshConversationViews(key);
+  }
+
+  /** Remove a draft by id. Ids are unique, so it is found even if its
+   * conversation was re-keyed while the click was in flight. */
+  private handleDeleteDraft(tabId: string | undefined, draftId: string): void {
+    const all = this.savedDraftsAll();
+    const hint = tabId || this.activeKey;
+    const keys = hint && all[hint] ? [hint, ...Object.keys(all)] : Object.keys(all);
+    for (const key of keys) {
+      const list = all[key];
+      if (!list?.some((d) => d.id === draftId)) {
+        continue;
+      }
+      const rest = list.filter((d) => d.id !== draftId);
+      if (rest.length > 0) {
+        all[key] = rest;
+      } else {
+        delete all[key];
+      }
+      this.persistSavedDrafts();
+      this.refreshConversationViews(key);
+      return;
+    }
+  }
+
+  /** A conversation changed keys: its saved drafts go with it. */
+  private moveSavedDrafts(oldKey: string, newKey: string): void {
+    const all = this.savedDraftsAll();
+    const list = all[oldKey];
+    if (!list || oldKey === newKey) {
+      return;
+    }
+    delete all[oldKey];
+    all[newKey] = [...(all[newKey] ?? []), ...list];
+    this.persistSavedDrafts();
   }
 
   /** Where display images live as files: served to the webview via
@@ -7247,8 +7429,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return src;
     }
     const webview = this.webview;
-    const dir = webview ? this.ensureImageCacheDir() : undefined;
-    if (!webview || !dir) {
+    if (!webview) {
       return src;
     }
     // Identity without hashing the multi-MB string on every lookup.
@@ -7257,9 +7438,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (hit) {
       return hit;
     }
+    const file = this.writeImageCacheFile(src);
+    if (!file) {
+      return src;
+    }
+    try {
+      const uri = webview.asWebviewUri(vscode.Uri.file(file)).toString();
+      this.imageCacheIndex.set(key, uri);
+      return uri;
+    } catch (e) {
+      log("WARN", "externalizeImage failed:", e);
+      return src;
+    }
+  }
+
+  /** Write a base64 image data URL into the image cache and return the file's
+   * path. Content-addressed (sha1 of the data URL), so the same image is only
+   * ever stored once. Undefined when it isn't an image data URL or the cache
+   * can't be written. */
+  private writeImageCacheFile(src: string): string | undefined {
+    const dir = this.ensureImageCacheDir();
+    if (!dir) {
+      return undefined;
+    }
     const m = /^data:image\/(png|jpeg|jpg|webp|gif|bmp);base64,(.+)$/.exec(src);
     if (!m) {
-      return src;
+      return undefined;
     }
     try {
       const ext = m[1] === "jpg" ? "jpeg" : m[1];
@@ -7272,24 +7476,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!fs.existsSync(file)) {
         fs.writeFileSync(file, Buffer.from(m[2], "base64"));
       }
-      const uri = webview.asWebviewUri(vscode.Uri.file(file)).toString();
-      this.imageCacheIndex.set(key, uri);
-      return uri;
+      return file;
     } catch (e) {
-      log("WARN", "externalizeImage failed:", e);
-      return src;
+      log("WARN", "Image cache write failed:", e);
+      return undefined;
     }
   }
 
   /** Map a webview resource URI back to the local file it serves — only for
-   * files inside our image cache (used by "open image in editor tab"). */
+   * files inside our image cache (used by "open image in editor tab", and to
+   * turn cached images back into base64 before they go to the CLI). */
   private webviewUriToFile(src: string): string | undefined {
     if (!/^https:\/\/[^/]*vscode-resource[^/]*\//.test(src)) {
       return undefined;
     }
     try {
       const pathname = decodeURIComponent(new URL(src).pathname);
-      const dir = this.imageCacheDir;
+      // ensure, not just read: right after a reload nothing may have been
+      // externalized yet, and a restored draft's images must still map back.
+      const dir = this.ensureImageCacheDir();
       if (
         dir &&
         pathname.startsWith(dir + path.sep) &&

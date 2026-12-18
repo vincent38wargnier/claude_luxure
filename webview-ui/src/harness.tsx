@@ -6,6 +6,7 @@ import SkillsPanel from "./components/skills/SkillsPanel";
 import type {
   ChatMessage,
   QueuedMessage,
+  SavedDraft,
   SessionInfo,
   SessionMarker,
   SkillInfo,
@@ -25,6 +26,7 @@ import type {
  *   ?skills=1     — the skills manager panel with mock skills (tests search)
  *   ?newpostit=1  — the post-it before its emoji is picked (placeholder "?")
  *   ?split=1      — split view: a second, mid-turn conversation beside the main
+ *   ?drafts=1     — saved drafts pinned as sticky notes (one with images)
  */
 
 /** A fake screenshot as an SVG data URI — deterministic, offline. */
@@ -382,6 +384,25 @@ const liveText =
 // ?split=1: a second conversation in the split pane, mid-turn.
 const splitDemo = params.has("split");
 
+// ?drafts=1: two messages parked from the main conversation's composer.
+const draftsDemo = params.has("drafts");
+const demoDrafts: SavedDraft[] = [
+  {
+    id: "d-form",
+    text: "there are still bugs in the form. why when i add a character it's necessarily added as a child?\n\nIt feels complicated, cause the persons detailed are asked later, but its not clear.",
+    images: [
+      shot("Who stars in the movie?", "#0f766e", 900, 1100),
+      shot("Character · Child", "#be123c", 900, 1100),
+    ],
+    createdAt: now - 14 * 60_000,
+  },
+  {
+    id: "d-copy",
+    text: "also rename the Review button to Review changes, and keep it disabled while a turn runs",
+    createdAt: now - 3 * 60_000,
+  },
+];
+
 /** Realistic jsdiff createPatch output for the Review panel fixtures. */
 function patch(name: string, hunks: string): string {
   return (
@@ -526,6 +547,29 @@ function ChatHarness() {
     ];
     window.postMessage({ type: "promptHistory", entries }, "*");
   }, []);
+  // Mirrors the provider's saved drafts (per conversation) — save appends,
+  // load/delete removes; the 30ms delay stands in for the host round-trip.
+  const [drafts, setDrafts] = useState<Record<string, SavedDraft[]>>(
+    (): Record<string, SavedDraft[]> => (draftsDemo ? { "s-main": demoDrafts } : {})
+  );
+  const draftIdRef = useRef(0);
+  const saveDraftFor = (id: string) => (text: string, images: string[]) => {
+    console.log(`[harness] saveDraft session=${id} images=${images.length} text=${text.slice(0, 40)}`);
+    const draft: SavedDraft = {
+      id: `d${++draftIdRef.current}`,
+      text,
+      images: images.length > 0 ? images : undefined,
+      createdAt: Date.now(),
+    };
+    setTimeout(() => setDrafts((d) => ({ ...d, [id]: [...(d[id] ?? []), draft] })), 30);
+  };
+  const deleteDraftFor = (id: string) => (draftId: string) => {
+    console.log(`[harness] deleteDraft session=${id} draft=${draftId}`);
+    setTimeout(
+      () => setDrafts((d) => ({ ...d, [id]: (d[id] ?? []).filter((x) => x.id !== draftId) })),
+      30
+    );
+  };
   // Mirrors App's queue-while-streaming behavior so the flow is testable here.
   const [queued, setQueued] = useState<QueuedMessage[]>([]);
   const queueIdRef = useRef(0);
@@ -748,6 +792,9 @@ function ChatHarness() {
         onRejectChange={noop}
         onAcceptAll={noop}
         onRejectAll={noop}
+        savedDrafts={activeId ? drafts[activeId] : undefined}
+        onSaveDraft={activeId ? saveDraftFor(activeId) : undefined}
+        onDeleteDraft={activeId ? deleteDraftFor(activeId) : undefined}
       />
     );
   };

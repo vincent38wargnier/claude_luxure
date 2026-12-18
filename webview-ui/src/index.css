@@ -226,6 +226,139 @@ textarea:focus-visible {
   to { transform: rotate(360deg); }
 }
 
+/* Saved drafts: messages parked from the composer, pinned as small sticky
+   notes on the right of the transcript, newest nearest the composer. Same
+   paper as the conversation post-it (its color too). The shelf is sticky
+   inside the scroller: at the bottom it sits below the last message instead
+   of covering it; scrolled up, it floats over the transcript. Only the notes
+   take clicks — the shelf's empty width lets them through. */
+.draft-shelf {
+  position: sticky;
+  /* + the scroller's 8px padding = the 12px gap the shelf has at rest
+     (after the end marker's 4px margin), so it doesn't jump on scroll. */
+  bottom: 4px;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 9px;
+  padding: 8px 14px 4px;
+  pointer-events: none;
+}
+.draft-shelf.is-crowded {
+  max-height: 45vh;
+  overflow-y: auto;
+  padding-bottom: 14px; /* room for a hovered note's shadow inside the clip */
+}
+.draft-note {
+  position: relative;
+  flex-shrink: 0;
+  width: 128px;
+  pointer-events: auto;
+  border-radius: 2px;
+  color: rgba(30, 25, 10, 0.85);
+  transform: rotate(var(--postit-rot, -1deg));
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.3),
+    0 0.5px 1.5px rgba(0, 0, 0, 0.25);
+  background-image: linear-gradient(
+    175deg,
+    rgba(255, 255, 255, 0.35),
+    rgba(255, 255, 255, 0) 45%,
+    rgba(0, 0, 0, 0.05)
+  );
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.draft-note:hover,
+.draft-note:focus-within {
+  transform: rotate(0deg) scale(1.04);
+  box-shadow:
+    0 4px 10px rgba(0, 0, 0, 0.35),
+    0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.draft-note-fresh {
+  animation: draft-note-in 0.22s ease-out;
+}
+@keyframes draft-note-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) rotate(var(--postit-rot, -1deg)) scale(0.9);
+  }
+}
+.draft-note-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 8px 7px;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  border-radius: inherit;
+}
+.draft-note-body:focus-visible {
+  outline: 2px solid rgba(30, 25, 10, 0.55);
+  outline-offset: 1px;
+}
+.draft-note-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.3;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.draft-note-text.draft-note-text-short {
+  -webkit-line-clamp: 2;
+}
+.draft-note-empty {
+  font-style: italic;
+  opacity: 0.7;
+}
+.draft-note-images {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.draft-note-images img {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(30, 25, 10, 0.25);
+}
+.draft-note-more {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.75;
+}
+.draft-note-delete {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 9999px;
+  background: rgba(30, 25, 10, 0.8);
+  color: #fff;
+  font-size: 11px;
+  line-height: 16px;
+  opacity: 0;
+}
+.draft-note:hover .draft-note-delete,
+.draft-note:focus-within .draft-note-delete,
+.draft-note-delete.is-armed {
+  opacity: 1;
+}
+.draft-note-delete.is-armed {
+  background: #dc2626;
+  font-size: 10px;
+  font-weight: 600;
+}
+
 /* Tab drag & drop: insertion caret on the tab a drop would land before. */
 .tab-drop-before {
   box-shadow: inset 2px 0 0 0 #60a5fa;

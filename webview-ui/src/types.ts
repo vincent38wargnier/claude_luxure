@@ -287,6 +287,21 @@ export interface ExtensionState {
    * gets a tail window of the transcript (heap protection). Drives the
    * "Show earlier messages" affordance. */
   historyTruncated?: number;
+  /** Messages parked from this conversation's composer ("Save draft"), oldest
+   * first — rendered as sticky notes; clicking one loads it back. */
+  savedDrafts?: SavedDraft[];
+}
+
+/** A composer message parked with "Save draft": its text and images, kept per
+ * conversation (persisted by the extension) until loaded back or deleted. */
+export interface SavedDraft {
+  id: string;
+  text: string;
+  /** Attached images as webview resource URIs (the extension stores the files
+   * in its image cache and turns them back into base64 when sent). */
+  images?: string[];
+  /** Epoch ms when it was saved. */
+  createdAt: number;
 }
 
 export interface SessionInfo {
@@ -412,6 +427,11 @@ export type WebviewMessage =
   | { type: "exportConversation"; sessionId?: string }
   /** Post-it clicked: re-pick the active conversation's emoji from recent context. */
   | { type: "setMarkerNote"; note: string }
+  /** Park the composer's content as a saved draft on that conversation
+   * (default: the focused pane's). Images: data URLs or cache resource URIs. */
+  | { type: "saveDraft"; tabId?: string; text: string; images?: string[] }
+  /** A saved draft was loaded back into the composer, or discarded. */
+  | { type: "deleteDraft"; tabId?: string; draftId: string }
   | { type: "dismissTask"; toolUseId: string }
   /** Webview-side lag diagnostics, mirrored into the extension's log file
    * (prefixed `wv.`) so host and webview timings line up in one place. */

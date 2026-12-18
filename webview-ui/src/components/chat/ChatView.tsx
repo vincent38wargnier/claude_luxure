@@ -1,8 +1,9 @@
-import { useRef, useEffect, useState, useCallback, Fragment } from "react";
+import { useRef, useEffect, useState, useCallback, useMemo, Fragment } from "react";
 import { useRenderPerf } from "../../perf";
-import type { ChatMessage, CostInfo, ContextInfo, ActivityEvent, TaskActivity, TimelinePart, SessionInfo, SessionMarker, Mode, EffortLevel, PendingDiff, McpServerStatus, StoredAccount, UsageInfo, QueuedMessage } from "../../types";
+import type { ChatMessage, CostInfo, ContextInfo, ActivityEvent, TaskActivity, TimelinePart, SessionInfo, SessionMarker, Mode, EffortLevel, PendingDiff, McpServerStatus, StoredAccount, UsageInfo, QueuedMessage, SavedDraft } from "../../types";
 import MessageRow from "./MessageRow";
-import ChatTextArea from "./ChatTextArea";
+import ChatTextArea, { type ComposerHandle } from "./ChatTextArea";
+import DraftPostIts from "./DraftPostIts";
 import TabBar from "./TabBar";
 import SessionPostIt from "./SessionPostIt";
 import MarkerNoteModal from "./MarkerNoteModal";
@@ -132,6 +133,10 @@ interface ChatViewProps {
   onForceNext?: () => void;
   onEditMessage?: (messageId: string, text: string, images?: string[]) => void;
   onSwitchFork?: (anchorId: string, index: number) => void;
+  /** This conversation's parked composer messages (oldest first). */
+  savedDrafts?: SavedDraft[];
+  onSaveDraft?: (text: string, images: string[]) => void;
+  onDeleteDraft?: (draftId: string) => void;
 }
 
 export default function ChatView({
@@ -221,6 +226,9 @@ export default function ChatView({
   onForceNext,
   onEditMessage,
   onSwitchFork,
+  savedDrafts,
+  onSaveDraft,
+  onDeleteDraft,
 }: ChatViewProps) {
   // Lag diagnostics: flags expensive transcript re-renders (React commit time).
   useRenderPerf("ChatView", { msgs: messages.length, pane: paneIndex });
@@ -231,6 +239,14 @@ export default function ChatView({
   const [showReview, setShowReview] = useState(false);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [noteModalOpen, setNoteModalOpen] = useState(false);
+  const composerRef = useRef<ComposerHandle>(null);
+  // Notes just loaded or deleted hide at once — before the host's updated
+  // list lands — so a double click can't load the same draft twice.
+  const [hiddenDraftIds, setHiddenDraftIds] = useState<string[]>([]);
+  const visibleDrafts = useMemo(
+    () => (savedDrafts ?? []).filter((d) => !hiddenDraftIds.includes(d.id)),
+    [savedDrafts, hiddenDraftIds]
+  );
 
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -292,6 +308,52 @@ export default function ChatView({
       setEditingMessageId(null);
     }
   }, [messages, editingMessageId]);
+
+  // Forget hidden ids once the host's list no longer has them.
+  useEffect(() => {
+    setHiddenDraftIds((ids) => {
+      const live = new Set((savedDrafts ?? []).map((d) => d.id));
+      const next = ids.filter((id) => live.has(id));
+      return next.length === ids.length ? ids : next;
+    });
+  }, [savedDrafts]);
+
+  // A new note grows the shelf at the end of the transcript; if the user was
+  // reading the bottom, follow it so the note doesn't sit on the last lines.
+  useEffect(() => {
+    if (visibleDrafts.length > 0 && stickToBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [visibleDrafts.length]);
+
+  // Clicking a note loads it back into the composer. Whatever was being
+  // written there is parked as a new note first — nothing is overwritten.
+  const handleLoadDraft = useCallback(
+    (draft: SavedDraft) => {
+      const composer = composerRef.current;
+      if (!composer) return;
+      const current = composer.getContent();
+      const parking =
+        current.text.trim().length > 0 || current.images.length > 0;
+      if (parking && !onSaveDraft) return;
+      if (parking) onSaveDraft?.(current.text, current.images);
+      composer.setContent(draft.text, draft.images ?? []);
+      setHiddenDraftIds((ids) => [...ids, draft.id]);
+      onDeleteDraft?.(draft.id);
+      if (parking) {
+        composer.showNotice("What you were writing was saved as a draft");
+      }
+    },
+    [onSaveDraft, onDeleteDraft]
+  );
+
+  const handleDeleteDraft = useCallback(
+    (draftId: string) => {
+      setHiddenDraftIds((ids) => [...ids, draftId]);
+      onDeleteDraft?.(draftId);
+    },
+    [onDeleteDraft]
+  );
 
   const handleReview = useCallback(() => {
     setShowReview((prev) => !prev);
@@ -451,6 +513,17 @@ export default function ChatView({
           !isStreaming &&
           messages.length > 0 && <SummaryDivider />}
 
+        {/* Saved drafts: sticky inside the scroller, so at the bottom they sit
+            below the last message and scrolled up they float over it. */}
+        {visibleDrafts.length > 0 && onDeleteDraft && (
+          <DraftPostIts
+            drafts={visibleDrafts}
+            color={marker?.color}
+            onLoad={handleLoadDraft}
+            onDelete={handleDeleteDraft}
+          />
+        )}
+
         <div ref={messagesEndRef} />
       </div>
       </div>
@@ -559,6 +632,8 @@ export default function ChatView({
 
       {/* Input area */}
       <ChatTextArea
+        ref={composerRef}
+        onSaveDraft={onSaveDraft}
         mode={mode}
         model={model}
         modelOptions={modelOptions}

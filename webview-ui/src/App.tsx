@@ -31,6 +31,7 @@ import type {
   StoredAccount,
   UsageInfo,
   QueuedMessage,
+  WebviewMessage,
 } from "./types";
 
 /** Replace a task card (matched by toolUseId) inside timeline parts,
@@ -999,6 +1000,22 @@ export default function App() {
         onForceNext={handleForceNext}
         onEditMessage={handleEditMessage}
         onSwitchFork={handleSwitchFork}
+        savedDrafts={pv.savedDrafts}
+        onSaveDraft={(text, images) =>
+          vscode.postMessage({
+            type: "saveDraft",
+            tabId: activeId,
+            text,
+            images: images.length > 0 ? images : undefined,
+          } satisfies WebviewMessage)
+        }
+        onDeleteDraft={(draftId) =>
+          vscode.postMessage({
+            type: "deleteDraft",
+            tabId: activeId,
+            draftId,
+          } satisfies WebviewMessage)
+        }
       />
     );
   };
