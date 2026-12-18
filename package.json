@@ -34,6 +34,11 @@
           "type": "webview",
           "id": "claude-luxure.chatView",
           "name": "Chat"
+        },
+        {
+          "id": "claude-luxure.dropZone",
+          "name": "Drop files",
+          "initialSize": 1
         }
       ]
     },

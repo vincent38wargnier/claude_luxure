@@ -4,6 +4,7 @@ import { VirtualDocProvider, DIFF_SCHEME } from "./diff/VirtualDocProvider";
 import { log, clearLog } from "./utils/logger";
 import { clearClaudePathCache } from "./utils/claude-path";
 import { clearCodexPathCache } from "./utils/codex-path";
+import { registerDropZone } from "./dropZone";
 
 export function activate(context: vscode.ExtensionContext) {
   clearLog();
@@ -38,6 +39,16 @@ export function activate(context: vscode.ExtensionContext) {
       provider,
       { webviewOptions: { retainContextWhenHidden: true } }
     )
+  );
+
+  // Explorer drags can't reach the chat webview on VS Code 1.140+ (see
+  // dropZone.ts), so a native strip under the chat takes them instead.
+  context.subscriptions.push(
+    registerDropZone(async (paths) => {
+      await openChat();
+      for (const p of paths) provider.addFileToChat(p);
+      log("INFO", `dropZone: ${paths.length} path(s)`);
+    })
   );
 
   const diffContentProvider = new VirtualDocProvider();
