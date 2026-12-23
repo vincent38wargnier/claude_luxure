@@ -122,6 +122,14 @@ export interface UsageInfo {
   sevenDay?: UsageBucket | null;
   sevenDaySonnet?: UsageBucket | null;
   sevenDayOpus?: UsageBucket | null;
+  /** When this reading was fetched (epoch ms). Failed refreshes keep the last
+   * reading, so it can be old — the bars say so once it is. */
+  fetchedAt?: number;
+  /** Why the most recent refresh failed, if it did (e.g. "HTTP 429"). With no
+   * buckets at all, this is a "no reading yet" notice rather than usage. */
+  lastError?: string;
+  /** When the next refresh attempt is allowed (epoch ms), after a failure. */
+  retryAt?: number;
 }
 
 export interface ToolResultData {
@@ -223,6 +231,9 @@ export const AVAILABLE_MODELS = [
   // so the tag lives on that entry; Fable 5 keeps an explicit one.
   { id: "claude-fable-5-2", alias: "fable", label: "Fable 5.2" },
   { id: "claude-fable-5", alias: "fable-5", label: "Fable 5" },
+  // Opus 5.6 is baked into CLI 2.1.355+ (its `opus` alias); older CLIs map
+  // `opus` to 5.5 but still run this id, so the tag stays explicit.
+  { id: "claude-opus-5-6", alias: "opus-5-6", label: "Opus 5.6" },
   { id: "claude-opus-5-5", alias: "opus-5-5", label: "Opus 5.5" },
   { id: "claude-opus-5", alias: "opus-5", label: "Opus 5" },
   { id: "claude-sonnet-4-20250514", alias: "sonnet", label: "Sonnet 4" },

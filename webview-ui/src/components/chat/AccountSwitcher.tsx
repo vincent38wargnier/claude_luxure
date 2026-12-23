@@ -9,6 +9,7 @@ import {
   LogOut,
 } from "lucide-react";
 import type { AccountProvider, StoredAccount, UsageInfo } from "../../types";
+import { retryLabel, usageErrorLabel } from "./UsageBars";
 
 interface Props {
   accounts?: StoredAccount[];
@@ -100,7 +101,18 @@ function MiniUsage({ usage }: { usage: UsageInfo }) {
     bars.push({ pct: usage.sevenDay.utilization, color: "#f87171" });
   }
   if (bars.length === 0) {
-    return null;
+    // No reading yet, but a refresh failed: say why rather than show nothing.
+    if (!usage.lastError) {
+      return null;
+    }
+    return (
+      <div
+        className="mt-1 pl-[18px] text-[9px] text-vscode-descriptionFg opacity-60"
+        title={`No usage reading yet — the latest refresh failed (${usage.lastError}). It retries on its own.`}
+      >
+        usage {usageErrorLabel(usage.lastError)} · {retryLabel(usage.retryAt)}
+      </div>
+    );
   }
   return (
     <div className="flex items-center gap-2 mt-1 pl-[18px]">

@@ -70,6 +70,12 @@ import {
 import { extractMentions, resolveFromMention } from "../utils/path-mentions";
 import { fileLinkAction, resolveFileLink } from "../utils/fileLink";
 import { loadPromptHistory } from "../utils/promptHistory";
+import {
+  UsageCache,
+  parseRetryAfter,
+  tokenTag,
+  type UsageFetchResult,
+} from "../utils/usageCache";
 import { LlmSuggester } from "../utils/llmSuggester";
 import { log } from "../utils/logger";
 import { TranscriptStore } from "../utils/transcriptStore";
@@ -235,6 +241,15 @@ const RECOVERY_COOLDOWN_MS = 90_000;
 /** A tab idle at least this long (the strip's "1d" badge) is stale: stale
  * tabs are kept sorted newest → oldest at the right end of their strip. */
 const STALE_TAB_MS = 24 * 60 * 60 * 1000;
+/** Subscription-usage refresh cadence. Readings are shared by every window
+ * (see UsageCache), so these bound requests per ACCOUNT, not per window:
+ * on-demand refreshes (switch, tab change, turn end) reuse a reading younger
+ * than USAGE_FRESH_MS; the 180s timer reuses one younger than
+ * USAGE_POLL_MAX_AGE_MS — whichever window ticks first fetches, the rest
+ * read its result. */
+const USAGE_POLL_INTERVAL_MS = 180_000;
+const USAGE_POLL_MAX_AGE_MS = 150_000;
+const USAGE_FRESH_MS = 60_000;
 
 /** The bundled visual-proof MCP server, in both shapes the two CLIs need. */
 interface LuxureToolsSpec {
@@ -546,8 +561,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private skillsManager = new SkillsManager();
   private accountSubscription: string | undefined;
   private usagePollTimer: ReturnType<typeof setInterval> | undefined;
-  private usagePollInFlight = false;
   private usageAllInFlight = false;
+  private usageCacheStore: UsageCache | undefined;
+  // Switcher health flags from the last full poll, re-sent with every
+  // cache-only usageByAccount post (the webview replaces all three at once).
+  private usageFlags: {
+    disconnected: Record<string, boolean>;
+    loggedOut: Record<string, boolean>;
+  } = { disconnected: {}, loggedOut: {} };
   // Accounts whose CLI process returned a real auth failure (401) this session.
   // Ground truth that the stored token can't authenticate — flags the account as
   // disconnected even when {@link isOAuthDead} can't tell (e.g. an expired token
@@ -637,7 +658,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /** Give a runtime its own conversation-level settings: the persisted ones
-   * for a known session, else the provider-wide defaults at creation time. */
+   * for a known session, else the provider-wide defaults at creation time.
+   * That includes the account a known session is bound to. It used to be
+   * read only in startBridge, so after a window reload every restored tab
+   * showed Default (switcher tick, usage bars, model list) until its first
+   * send — which then ran on the bound account anyway. */
   private stampSettings(key: string, runtime: SessionRuntime): void {
     const persisted = !isDraftKey(key)
       ? this.context.workspaceState.get<{
@@ -651,6 +676,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     runtime.model = persisted?.model ?? this.model;
     runtime.effort = persisted?.effort ?? this.effort;
     runtime.globalMemory = persisted?.globalMemory ?? this.globalMemory;
+    if (!isDraftKey(key)) {
+      runtime.accountId ??= this.boundAccountFor(key);
+    }
+  }
+
+  /** The account a known session runs on: the one persisted for it (at its
+   * first turn, or by a switch), or undefined — Default — when none was
+   * stored or the stored one has since been removed (a removed account has
+   * no config dir, so the session would spawn on Default anyway). */
+  private boundAccountFor(sessionId: string): string | undefined {
+    const id = this.context.workspaceState.get<string>(
+      `claude-luxure.accountFor.${sessionId}`
+    );
+    return id && this.getAddedAccounts().some((a) => a.id === id)
+      ? id
+      : undefined;
   }
 
   private persistSettingsFor(runtime: SessionRuntime): void {
@@ -2356,6 +2397,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         this.handleListSessions();
         this.sendAccountsList();
+        // Posts made before this "ready" were dropped — including the first
+        // full usage poll, started in resolveWebviewView, which (served from
+        // the shared cache, no network) usually finishes before the webview
+        // listens. Re-send the switcher's per-account bars from the cache;
+        // pollUsageForActive repaints the composer's.
+        this.postUsageByAccount();
         void this.pollUsageForActive();
         break;
       }
@@ -3085,6 +3132,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     accountId: string,
     loggedOut: boolean
   ): Promise<void> {
+    if (loggedOut) {
+      // Its token is gone; a reconnect may even land a different account in
+      // the slot — the old numbers must not outlive the login they came from.
+      this.usageCache.forget(accountId);
+    }
     const current = this.getLoggedOutAccountIds();
     const next = loggedOut
       ? Array.from(new Set([...current, accountId]))
@@ -3176,7 +3228,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this.sendAccountsList();
     this.sendState();
-    void this.pollUsageForAll();
+    // Show the new account's last reading at once and refresh only it, if
+    // stale. (This used to re-fetch EVERY account on each switch — a burst that
+    // tripped the endpoint's 429 and, before failures kept the last reading,
+    // blanked the bars right after switching.)
+    void this.pollUsageForActive();
     void this.refreshCodexModels(accountId);
   }
 
@@ -3693,6 +3749,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     await this.setLoggedOut(accountId, false);
     this.authFailedAccountIds.delete(accountId);
+    this.usageCache.forget(accountId);
     const added = this.getAddedAccounts().filter((a) => a.id !== accountId);
     await this.context.globalState.update("claude-luxure.accounts", added);
     if (
@@ -3819,6 +3876,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     this.authFailedAccountIds.delete(accountId);
     await this.setLoggedOut(accountId, false);
+    // The reconnect may have landed a different ChatGPT account in the slot.
+    this.usageCache.forget(accountId);
     await this.refreshCodexProfile(accountId, configDir);
     this.sendAccountsList();
     void this.pollUsageForAll();
@@ -3971,6 +4030,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // stops showing as disconnected.
     this.authFailedAccountIds.delete(accountId);
     await this.setLoggedOut(accountId, false);
+    // Another window may have cached a reading with the old token while its
+    // keychain cache still held it; the slot may now be a different account.
+    this.usageCache.forget(accountId);
 
     // Refresh the stored profile (subscription/email can change on re-login —
     // and a reconnect is allowed to land on a different Claude account).
@@ -4273,8 +4335,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * scopes) for an account: for a config-dir account, its own keychain entry
    * (full scope, so the usage endpoint allows it), falling back to the Linux
    * `.credentials.json`; for the Default account, the auto-refreshed keychain
-   * token. Source of truth for both {@link resolveUsageToken} and
-   * {@link isOAuthDead}. */
+   * token. Source of truth for both the usage fetch
+   * ({@link refreshAccountUsage}) and {@link isOAuthDead}. */
   private async resolveOAuthRecord(
     accountId: string | undefined
   ): Promise<Record<string, any> | undefined> {
@@ -4302,13 +4364,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     return await this.readKeychainRecord();
-  }
-
-  /** Access token for GET /api/oauth/usage and for judging connection health. */
-  private async resolveUsageToken(
-    accountId: string | undefined
-  ): Promise<string | undefined> {
-    return (await this.resolveOAuthRecord(accountId))?.accessToken;
   }
 
   /** True when an account's stored login can no longer authenticate AND can't
@@ -4410,8 +4465,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /** Fetch subscription usage. The endpoint is undocumented (it powers the CLI's
-   * /usage view); isolated here so it's easy to fix if the contract changes. */
-  private async fetchUsage(token: string): Promise<UsageInfo | null> {
+   * /usage view); isolated here so it's easy to fix if the contract changes.
+   * A failure says why (status + Retry-After) instead of collapsing to null —
+   * the caller keeps the last reading and backs off accordingly. */
+  private async fetchUsage(token: string): Promise<UsageFetchResult> {
     const version = await this.getCliVersion();
     return new Promise((resolve) => {
       const req = https.request(
@@ -4423,6 +4480,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             "anthropic-beta": "oauth-2025-04-20",
             "User-Agent": `claude-code/${version}`,
           },
+          // A hung socket must not wedge the poll (it holds the account's lock).
+          timeout: 15_000,
         },
         (res) => {
           let body = "";
@@ -4430,8 +4489,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           res.on("end", () => {
             const status = res.statusCode || 0;
             if (status < 200 || status >= 300) {
-              log("WARN", "usage endpoint status:", String(status));
-              resolve(null);
+              resolve({
+                ok: false,
+                status,
+                retryAfterMs: parseRetryAfter(res.headers["retry-after"]),
+                error: `HTTP ${status}`,
+              });
               return;
             }
             try {
@@ -4441,60 +4504,148 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                   ? { utilization: b.utilization, resetsAt: b.resets_at }
                   : null;
               resolve({
-                fiveHour: bucket(data.five_hour),
-                sevenDay: bucket(data.seven_day),
-                sevenDaySonnet: bucket(data.seven_day_sonnet),
-                sevenDayOpus: bucket(data.seven_day_opus),
+                ok: true,
+                usage: {
+                  fiveHour: bucket(data.five_hour),
+                  sevenDay: bucket(data.seven_day),
+                  sevenDaySonnet: bucket(data.seven_day_sonnet),
+                  sevenDayOpus: bucket(data.seven_day_opus),
+                },
               });
             } catch {
-              resolve(null);
+              resolve({ ok: false, status, error: "unreadable response" });
             }
           });
         }
       );
+      req.on("timeout", () => req.destroy(new Error("timed out after 15s")));
       req.on("error", (err) => {
-        log("WARN", "usage fetch error:", String(err));
-        resolve(null);
+        resolve({ ok: false, error: String(err) });
       });
       req.end();
     });
   }
 
-  private async pollUsageForActive(): Promise<void> {
-    if (this.usagePollInFlight) {
-      return;
+  /** The usage readings shared by every window (see {@link UsageCache}).
+   * Lazy because globalStorageUri is only read once the context exists. */
+  private get usageCache(): UsageCache {
+    return (this.usageCacheStore ??= new UsageCache(
+      path.join(this.context.globalStorageUri.fsPath, "usage-cache")
+    ));
+  }
+
+  private activeUsageAccountId(): string {
+    const runtime = this.activeKey ? this.runtimes.get(this.activeKey) : undefined;
+    return runtime?.accountId || "default";
+  }
+
+  /** Paint the composer bars for whichever account is active NOW, from the
+   * cache — no network. Every usage path paints through here, so a fetch that
+   * lands after a switch can't show the previous account's numbers, and a
+   * failed fetch can't blank them (the cache keeps the last good reading). */
+  private postActiveUsage(): void {
+    this.postMessage({
+      type: "usageUpdate",
+      usage: this.usageCache.display(this.activeUsageAccountId()),
+    });
+  }
+
+  /** The switcher's per-account bars from the cache, plus the health flags the
+   * last full poll derived (the webview replaces all three together). */
+  private postUsageByAccount(): void {
+    const usageByAccount: Record<string, UsageInfo | null> = {};
+    for (const a of this.getAllAccounts()) {
+      usageByAccount[a.id] = this.usageCache.display(a.id);
     }
-    this.usagePollInFlight = true;
-    try {
-      const runtime = this.activeKey
-        ? this.runtimes.get(this.activeKey)
-        : undefined;
-      if (this.isCodexAccount(runtime?.accountId)) {
-        const usage = await codexUsage(
-          resolveCodexPath(),
-          this.getConfigDirForAccount(runtime?.accountId)
-        );
-        this.postMessage({ type: "usageUpdate", usage });
-        return;
+    this.postMessage({
+      type: "usageByAccount",
+      usageByAccount,
+      disconnected: this.usageFlags.disconnected,
+      loggedOut: this.usageFlags.loggedOut,
+    });
+  }
+
+  /**
+   * Refresh one account's reading if it's due: older than `maxAgeMs` in the
+   * shared cache, not backing off from a failure, and not being fetched by
+   * another window right now. "ok" only when THIS call fetched successfully —
+   * live proof the credential works, which the health logic relies on.
+   *
+   * Custom-API accounts have no usage endpoint. A Claude token that's missing,
+   * dead, or past its expiry would only 401 — the CLI renews it on its next
+   * request — so those keep their last reading instead of spending a call.
+   */
+  private async refreshAccountUsage(
+    accountId: string,
+    maxAgeMs: number
+  ): Promise<"ok" | "failed" | "skipped"> {
+    const provider = this.providerFor(accountId);
+    if (provider === "custom") {
+      return "skipped";
+    }
+    let fetcher: () => Promise<UsageFetchResult>;
+    let tag: string | undefined;
+    if (provider === "codex") {
+      const codexHome = this.getConfigDirForAccount(accountId);
+      fetcher = async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const usage = await Promise.race([
+          codexUsage(resolveCodexPath(), codexHome),
+          new Promise<null>((r) => (timer = setTimeout(() => r(null), 30_000))),
+        ]).finally(() => clearTimeout(timer));
+        return usage
+          ? { ok: true, usage }
+          : { ok: false, error: "codex app-server returned no rate limits" };
+      };
+    } else {
+      const record = await this.resolveOAuthRecord(accountId);
+      const token: string | undefined = record?.accessToken;
+      const expiresAt =
+        typeof record?.expiresAt === "number" ? record.expiresAt : 0;
+      if (
+        !token ||
+        this.isOAuthDead(record) ||
+        (expiresAt > 0 && expiresAt <= Date.now())
+      ) {
+        return "skipped";
       }
-      const token = await this.resolveUsageToken(runtime?.accountId);
-      if (!token) {
-        this.postMessage({ type: "usageUpdate", usage: null });
-        return;
-      }
-      const usage = await this.fetchUsage(token);
-      this.postMessage({ type: "usageUpdate", usage });
-    } finally {
-      this.usagePollInFlight = false;
+      tag = tokenTag(token);
+      fetcher = () => this.fetchUsage(token);
+    }
+    const res = await this.usageCache.refresh(accountId, { maxAgeMs, tag }, fetcher);
+    if (res.outcome === "failed") {
+      log(
+        "WARN",
+        `usage refresh failed for ${accountId}: ${res.error} — keeping the last reading, next try in ${Math.round(res.retryInMs / 1000)}s`
+      );
+    }
+    return res.outcome;
+  }
+
+  /** Paint the active account's bars from the cache at once, then refresh that
+   * one account if its reading is stale. Runs on every account/tab switch and
+   * turn end — so it must stay cheap: at most one request, and none while any
+   * window holds a reading younger than {@link USAGE_FRESH_MS}. */
+  private async pollUsageForActive(): Promise<void> {
+    this.postActiveUsage();
+    const outcome = await this.refreshAccountUsage(
+      this.activeUsageAccountId(),
+      USAGE_FRESH_MS
+    );
+    if (outcome !== "skipped") {
+      // ok → new numbers; failed → same numbers, now noting the failure.
+      this.postActiveUsage();
+      this.postUsageByAccount();
     }
   }
 
-  /** Poll usage for every account in parallel (each has its own full-scope
-   * keychain token), so the switcher can show per-account bars. Also refreshes
-   * the active account's bottom bars from the same fetch. Called less often than
-   * {@link pollUsageForActive} (timer + account changes) to bound endpoint load —
-   * N accounts = N requests, vs. 1 for the active-only poll. */
-  private async pollUsageForAll(): Promise<void> {
+  /** Refresh every account whose reading is older than `maxAgeMs` (each has its
+   * own full-scope keychain token), so the switcher can show per-account bars,
+   * and re-derive each account's connected/disconnected state. Runs on the
+   * timer and after account changes (add/reconnect/disconnect/remove). */
+  private async pollUsageForAll(
+    maxAgeMs: number = USAGE_POLL_MAX_AGE_MS
+  ): Promise<void> {
     if (this.usageAllInFlight) {
       return;
     }
@@ -4508,17 +4659,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           // no HTTP call to make. A null answer IS the disconnected signal: the
           // app-server only serves rate limits for a home that's logged in.
           if (a.provider === "codex") {
-            const usage = await codexUsage(resolveCodexPath(), a.configDir);
+            const outcome = await this.refreshAccountUsage(a.id, maxAgeMs);
             let out = loggedOutIds.has(a.id);
-            if (usage) {
+            if (outcome === "ok") {
               this.authFailedAccountIds.delete(a.id);
               if (out) {
                 await this.setLoggedOut(a.id, false);
                 out = false;
               }
             }
-            const dead = !usage || this.authFailedAccountIds.has(a.id) || out;
-            return [a.id, usage, dead, out] as const;
+            // When this poll didn't ask (a recent reading, a back-off, or
+            // another window asking right now), the last answer stands.
+            const failing =
+              outcome === "failed" ||
+              (outcome === "skipped" && !!this.usageCache.read(a.id)?.lastError);
+            const dead = failing || this.authFailedAccountIds.has(a.id) || out;
+            return [a.id, dead, out] as const;
           }
           if (a.provider === "custom") {
             // No subscription usage endpoint behind a custom key — health is
@@ -4530,7 +4686,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             ));
             const out = loggedOutIds.has(a.id);
             const dead = !hasKey || this.authFailedAccountIds.has(a.id) || out;
-            return [a.id, null, dead, out] as const;
+            return [a.id, dead, out] as const;
           }
           const record = await this.resolveOAuthRecord(a.id);
           const heuristicDead = this.isOAuthDead(record);
@@ -4543,14 +4699,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           // rate limiter) until its credential looks renewed — at which point we
           // re-probe so an external re-login can clear the flag automatically.
           const wasAuthFailed = this.authFailedAccountIds.has(a.id);
+          let loggedOut = loggedOutIds.has(a.id);
           const shouldFetch =
             !heuristicDead && !!token && (!wasAuthFailed || looksRenewed);
-          const usage = shouldFetch ? await this.fetchUsage(token) : null;
+          // A flagged account needs a live answer to clear its flag: a cached
+          // reading (possibly from before the failure) proves nothing about
+          // the token it holds now — so skip the freshness window for it.
+          const outcome = shouldFetch
+            ? await this.refreshAccountUsage(
+                a.id,
+                wasAuthFailed || loggedOut ? 0 : maxAgeMs
+              )
+            : "skipped";
           // A successful probe is ground truth that the token works again —
           // including after a re-login done outside the extension, which also
           // undoes a deliberate disconnect.
-          let loggedOut = loggedOutIds.has(a.id);
-          if (usage) {
+          if (outcome === "ok") {
             this.authFailedAccountIds.delete(a.id);
             if (loggedOut) {
               await this.setLoggedOut(a.id, false);
@@ -4559,32 +4723,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           const dead =
             heuristicDead || this.authFailedAccountIds.has(a.id) || loggedOut;
-          return [a.id, usage, dead, loggedOut] as const;
+          return [a.id, dead, loggedOut] as const;
         })
       );
-      const usageByAccount: Record<string, UsageInfo | null> = {};
       const disconnected: Record<string, boolean> = {};
       const loggedOut: Record<string, boolean> = {};
-      for (const [id, usage, dead, out] of entries) {
-        usageByAccount[id] = usage;
+      for (const [id, dead, out] of entries) {
         disconnected[id] = dead;
         loggedOut[id] = out;
       }
-      this.postMessage({
-        type: "usageByAccount",
-        usageByAccount,
-        disconnected,
-        loggedOut,
-      });
-      // Keep the bottom bars in sync with the same data, no extra request.
-      const runtime = this.activeKey
-        ? this.runtimes.get(this.activeKey)
-        : undefined;
-      const activeId = runtime?.accountId || "default";
-      this.postMessage({
-        type: "usageUpdate",
-        usage: usageByAccount[activeId] ?? null,
-      });
+      this.usageFlags = { disconnected, loggedOut };
+      // Bars come from the cache — fresh where this poll (or another window)
+      // just fetched, the last good reading where a fetch failed or was skipped.
+      this.postUsageByAccount();
+      this.postActiveUsage();
     } finally {
       this.usageAllInFlight = false;
     }
@@ -4595,10 +4747,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     void this.pollUsageForAll();
-    // The endpoint is safe at ~180s intervals; tokens auto-refresh server-side.
+    // Every window runs this timer, but the shared cache means only the first
+    // tick past USAGE_POLL_MAX_AGE_MS actually fetches each account.
     this.usagePollTimer = setInterval(
       () => void this.pollUsageForAll(),
-      180_000
+      USAGE_POLL_INTERVAL_MS
     );
   }
 
@@ -5102,9 +5255,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Resolve which account this conversation is bound to (restoring a persisted
     // binding for resumed sessions), then the config dir to spawn it under.
     if (!runtime.accountId && runtime.sessionId) {
-      runtime.accountId = this.context.workspaceState.get<string>(
-        `claude-luxure.accountFor.${runtime.sessionId}`
-      );
+      runtime.accountId = this.boundAccountFor(runtime.sessionId);
     }
     const configDir = this.getConfigDirForAccount(runtime.accountId);
     // Ensure the account's config dir shares the session store + skills (also
